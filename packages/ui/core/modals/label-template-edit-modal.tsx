@@ -159,8 +159,8 @@ export const LabelTemplateEditModalProvider = ({
                 <div>
                   <button
                     type="button"
-                    className={`button is-small is-primary mx-1 ${isNoneOrEmpty(template.id) ? "is-static" : ""}`}
-                    disabled={isNoneOrEmpty(template.id) || printer.isLoading}
+                    className={`button is-small is-primary mx-1 ${isNoneOrEmpty(template.template) || isNoneOrEmpty(operation?.connection.id) ? "is-static" : ""}`}
+                    disabled={isNoneOrEmpty(template.template) || isNoneOrEmpty(operation?.connection.id) || printer.isLoading}
                     onClick={() => printer.openCarrierLabelPreview(operation?.connection.id)}
                   >
                     Preview Template
