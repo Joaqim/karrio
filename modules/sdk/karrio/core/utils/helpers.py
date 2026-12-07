@@ -336,81 +336,103 @@ class _BufferedResponse:
         pass
 
 
+_REDACTED_HEADERS = {
+    "authorization",
+    "x-api-key",
+    "x-auth-token",
+    "x-secret-key",
+    # carrier-specific API key headers
+    "access_key",
+    "access-key",
+    "api-key",
+    "apikey",
+    "x-access-key",
+    "x-api-secret",
+    "x-client-secret",
+    "client-secret",
+    "client_secret",
+}
+
+
 def _urlopen_with_span(req: Request, timeout=None):
     """Wrap urllib urlopen with a Sentry performance span.
 
     Creates a child span under the active Sentry transaction so carrier
     HTTP calls appear in the trace waterfall, including request body,
     request headers, response body, and status code.
-    Falls back to plain urlopen when sentry_sdk is not installed or no
-    transaction is active. The outer try/except is deliberately broad —
-    tracing must never break the actual carrier request.
+    Falls back to plain urlopen when sentry_sdk is not installed or the
+    span cannot be opened. Tracing failures never affect the request, and
+    the request is sent exactly once: whatever urlopen raises propagates
+    unchanged, so a failed or timed-out carrier call is never re-sent here.
     """
-    try:
-        import sentry_sdk  # type: ignore[import-not-found]
-        with sentry_sdk.start_span(
-            op="http.client",
-            description=f"{req.get_method()} {req.full_url}",
-        ) as span:
-            span.set_data("http.method", req.get_method())
-            span.set_data("http.url", req.full_url)
+    span_context = failsafe(lambda: _start_http_span(req))
+    span = failsafe(lambda: span_context.__enter__()) if span_context else None
 
-            # Request body (decoded, capped at 4KB)
-            if req.data:
-                try:
-                    body = req.data.decode("utf-8") if isinstance(req.data, bytes) else str(req.data)
-                    span.set_data("http.request.body", body[:4096])
-                    span.set_data("request.body", body[:4096])
-                except Exception:
-                    span.set_data("http.request.body", "<binary>")
-
-            # Request headers (sensitive values redacted)
-            try:
-                _redacted = {
-                    "authorization",
-                    "x-api-key",
-                    "x-auth-token",
-                    "x-secret-key",
-                    # carrier-specific API key headers
-                    "access_key",
-                    "access-key",
-                    "api-key",
-                    "apikey",
-                    "x-access-key",
-                    "x-api-secret",
-                    "x-client-secret",
-                    "client-secret",
-                    "client_secret",
-                }
-                headers = {
-                    k: ("***" if k.lower() in _redacted else v)
-                    for k, v in req.headers.items()
-                }
-                span.set_data("http.request.headers", headers)
-                span.set_data("request.headers", headers)
-            except Exception:
-                pass
-
-            # Make the request and buffer the response body
-            raw_resp = urlopen(req, timeout=timeout)
-            buffered = _BufferedResponse(raw_resp)
-
-            span.set_data("http.status_code", buffered.status)
-            span.set_data("http.response.status_code", buffered.status)
-
-            # Response body (decoded, capped at 4KB)
-            try:
-                resp_body = buffered._raw.decode("utf-8", errors="replace")[:4096]
-                span.set_data("http.response.body", resp_body)
-                span.set_data("response.body", resp_body)
-            except Exception:
-                pass
-
-            return buffered
-    except Exception:
-        # sentry_sdk not available, no active transaction, or span setup error —
-        # always fall back to plain urlopen so the carrier request still goes through
+    if span is None:
         return urlopen(req, timeout=timeout)
+
+    failsafe(lambda: _record_http_request(span, req))
+
+    try:
+        response = _BufferedResponse(urlopen(req, timeout=timeout))
+    except BaseException as error:
+        failsafe(
+            lambda: span_context.__exit__(type(error), error, error.__traceback__)
+        )
+        raise
+
+    failsafe(lambda: _record_http_response(span, response))
+    failsafe(lambda: span_context.__exit__(None, None, None))
+
+    return response
+
+
+def _start_http_span(req: Request):
+    import sentry_sdk  # type: ignore[import-not-found]
+
+    return sentry_sdk.start_span(
+        op="http.client",
+        description=f"{req.get_method()} {req.full_url}",
+    )
+
+
+def _record_http_request(span, req: Request):
+    span.set_data("http.method", req.get_method())
+    span.set_data("http.url", req.full_url)
+
+    # Request body (decoded, capped at 4KB)
+    if req.data:
+        try:
+            body = (
+                req.data.decode("utf-8")
+                if isinstance(req.data, bytes)
+                else str(req.data)
+            )
+            span.set_data("http.request.body", body[:4096])
+            span.set_data("request.body", body[:4096])
+        except Exception:
+            span.set_data("http.request.body", "<binary>")
+
+    # Request headers (sensitive values redacted)
+    try:
+        headers = {
+            k: ("***" if k.lower() in _REDACTED_HEADERS else v)
+            for k, v in req.headers.items()
+        }
+        span.set_data("http.request.headers", headers)
+        span.set_data("request.headers", headers)
+    except Exception:
+        pass
+
+
+def _record_http_response(span, response: "_BufferedResponse"):
+    span.set_data("http.status_code", response.status)
+    span.set_data("http.response.status_code", response.status)
+
+    # Response body (decoded, capped at 4KB)
+    resp_body = response._raw.decode("utf-8", errors="replace")[:4096]
+    span.set_data("http.response.body", resp_body)
+    span.set_data("response.body", resp_body)
 
 
 def _resolve_request_id(trace) -> str:
