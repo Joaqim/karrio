@@ -283,9 +283,10 @@ class CarrierLabelPreview(AccessMixin, VirtualDownloadView):
 
         try:
             query_params = request.GET.dict()
+            carrier_name = (carrier.credentials or {}).get("custom_carrier_name")
 
             self.document = self._generate_label(carrier, format)
-            self.name = f"{carrier.custom_carrier_name}_label.{format}"
+            self.name = f"{carrier_name or carrier.carrier_id}_label.{format}"
             self.attachment = query_params.get("download", False)
 
             return super(CarrierLabelPreview, self).get(request, pk, format, **kwargs)
@@ -306,11 +307,10 @@ class CarrierLabelPreview(AccessMixin, VirtualDownloadView):
         import karrio.sdk as karrio
         import karrio.providers.generic.units as units
 
-        template = carrier.label_template
+        template = (carrier.credentials or {}).get("label_template")
+        sample = (template or {}).get("shipment_sample") or {}
         data = lib.identity(
-            template.shipment_sample
-            if template is not None and len(template.shipment_sample.items()) > 0
-            else units.SAMPLE_SHIPMENT_REQUEST
+            sample if any(sample) else units.SAMPLE_SHIPMENT_REQUEST
         )
         service = lib.identity(
             data.get("service") or next((s.service_code for s in carrier.services))

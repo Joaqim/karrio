@@ -1,6 +1,7 @@
 from unittest import mock
 
 from django.contrib.auth import get_user_model
+from django.urls import reverse
 from rest_framework import status
 from rest_framework.test import APIClient
 
@@ -16,11 +17,6 @@ class TestCarrierLabelPreviewAccess(APITestCase):
     """The label template preview of a generic connection is reached only by its owner,
     or through a resource token the owner minted. The test default access filter
     (`WideAccess`) filters nothing, so a per-owner filter is patched in.
-
-    Rendering itself is broken for every connection on this version (it reads
-    `carrier.label_template` and `carrier.custom_carrier_name`, which the connection
-    no longer has), so the owner's request is asserted to reach rendering and to end
-    in the fixed failure body, not in a PDF.
     """
 
     def setUp(self) -> None:
@@ -72,7 +68,7 @@ class TestCarrierLabelPreviewAccess(APITestCase):
             (anonymous.status_code, intruder.status_code, rendered_before_owner, self.render.call_count),
             (status.HTTP_403_FORBIDDEN, status.HTTP_404_NOT_FOUND, 0, 1),
         )
-        self.assertEqual((owner.status_code, owner.json()), (status.HTTP_409_CONFLICT, LABEL_PREVIEW_FAILED))
+        self.assertEqual((owner.status_code, owner["Content-Type"]), (status.HTTP_200_OK, "application/pdf; charset=utf-8"))
 
     def test_a_failed_render_does_not_echo_the_exception(self):
         self._as(self.victim)
@@ -93,7 +89,7 @@ class TestCarrierLabelPreviewAccess(APITestCase):
 
         self.assertEqual(
             (minted.status_code, response.status_code, self.render.call_count),
-            (status.HTTP_201_CREATED, status.HTTP_409_CONFLICT, 1),
+            (status.HTTP_201_CREATED, status.HTTP_200_OK, 1),
         )
 
     def test_another_tenant_cannot_mint_a_preview_token(self):
@@ -110,3 +106,74 @@ class TestCarrierLabelPreviewAccess(APITestCase):
         response = self.client.get(self.path, {"token": str(token)})
 
         self.assertEqual((response.status_code, self.render.call_count), (status.HTTP_403_FORBIDDEN, 0))
+
+
+class TestCarrierLabelPreview(APITestCase):
+    """Tests for GET /v1/carriers/{pk}/label.{format}."""
+
+    def setUp(self):
+        super().setUp()
+        self.generic_carrier = providers.CarrierConnection.objects.create(
+            carrier_code="generic",
+            carrier_id="custom_carrier",
+            test_mode=True,
+            created_by=self.user,
+            credentials=dict(
+                custom_carrier_name="Custom Carrier",
+                display_name="Custom Carrier Display",
+                label_template=LABEL_TEMPLATE,
+            ),
+            capabilities=["rating", "shipping"],
+        )
+
+    def test_label_preview(self):
+        """A generic connection with a persisted label_template renders it."""
+        url = reverse(
+            "karrio.server.providers:carrier-label",
+            kwargs=dict(pk=self.generic_carrier.id, format="svg"),
+        )
+        response = self.client.get(url)
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(b"".join(response.streaming_content), EXPECTED_LABEL)
+
+    def test_label_preview_without_template(self):
+        """A generic connection without a label_template falls back to the
+        default sample shipment and template."""
+        carrier = providers.CarrierConnection.objects.create(
+            carrier_code="generic",
+            carrier_id="custom_carrier_default",
+            test_mode=True,
+            created_by=self.user,
+            credentials=dict(
+                custom_carrier_name="Custom Carrier",
+                display_name="Custom Carrier Display",
+            ),
+            capabilities=["rating", "shipping"],
+        )
+        url = reverse(
+            "karrio.server.providers:carrier-label",
+            kwargs=dict(pk=carrier.id, format="svg"),
+        )
+        response = self.client.get(url)
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+
+
+LABEL_TEMPLATE = {
+    "slug": "ucc_128",
+    "width": 4,
+    "height": 6,
+    "template_type": "SVG",
+    # Renders the sample shipment shipper company name from
+    # karrio.providers.generic.units.SAMPLE_SHIPMENT_REQUEST.
+    "template": (
+        "<svg xmlns='http://www.w3.org/2000/svg' width='4in' height='6in'>"
+        "{{ shipment.shipper.get('company_name', '').upper() }}</svg>"
+    ),
+    "shipment_sample": {},
+}
+
+EXPECTED_LABEL = (
+    "<svg xmlns='http://www.w3.org/2000/svg' width='4in' height='6in'>CGI</svg>"
+).encode("utf-8")
