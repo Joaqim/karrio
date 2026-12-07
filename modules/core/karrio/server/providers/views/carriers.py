@@ -265,15 +265,22 @@ class CarrierLabelPreview(AccessMixin, VirtualDownloadView):
         if error:
             return error
 
-        # A signed-in caller sees only their own connections. A `?token=` link has no
-        # caller to scope to; /api/tokens minted it only for a connection its minter
-        # can see, and the token check above bound it to this exact pk.
+        # A signed-in caller sees only their own connections, and staff also the
+        # system connections. A `?token=` link has no caller to scope to; /api/tokens
+        # minted it only for a connection its minter can see (system connections only
+        # for staff), and the token check above bound it to this exact pk.
+        is_token_link = not request.user.is_authenticated
         connections = lib.identity(
-            models.CarrierConnection.access_by(request)
-            if request.user.is_authenticated
-            else models.CarrierConnection.objects
+            models.CarrierConnection.objects
+            if is_token_link
+            else models.CarrierConnection.access_by(request)
         )
         carrier = connections.filter(carrier_code="generic", pk=pk).first()
+
+        if carrier is None and (is_token_link or request.user.is_staff):
+            carrier = models.SystemConnection.objects.filter(
+                carrier_code="generic", pk=pk
+            ).first()
 
         if carrier is None:
             return JsonResponse(
@@ -283,7 +290,7 @@ class CarrierLabelPreview(AccessMixin, VirtualDownloadView):
 
         try:
             query_params = request.GET.dict()
-            carrier_name = (carrier.credentials or {}).get("custom_carrier_name")
+            carrier_name = carrier.get_credentials().get("custom_carrier_name")
 
             self.document = self._generate_label(carrier, format)
             self.name = f"{carrier_name or carrier.carrier_id}_label.{format}"
@@ -307,7 +314,7 @@ class CarrierLabelPreview(AccessMixin, VirtualDownloadView):
         import karrio.sdk as karrio
         import karrio.providers.generic.units as units
 
-        template = (carrier.credentials or {}).get("label_template")
+        template = carrier.get_credentials().get("label_template")
         sample = (template or {}).get("shipment_sample") or {}
         data = lib.identity(
             sample if any(sample) else units.SAMPLE_SHIPMENT_REQUEST

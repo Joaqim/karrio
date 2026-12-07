@@ -159,6 +159,38 @@ class TestCarrierLabelPreview(APITestCase):
 
         self.assertEqual(response.status_code, status.HTTP_200_OK)
 
+    def test_label_preview_for_system_connection(self):
+        """A staff caller's preview also resolves generic SystemConnections so
+        the admin label-template editor can preview system carrier templates."""
+        system_carrier = providers.SystemConnection.objects.create(
+            carrier_code="generic",
+            carrier_id="custom_system_carrier",
+            test_mode=True,
+            credentials=dict(
+                custom_carrier_name="System Custom Carrier",
+                label_template=LABEL_TEMPLATE,
+            ),
+            capabilities=["rating", "shipping"],
+        )
+        url = reverse(
+            "karrio.server.providers:carrier-label",
+            kwargs=dict(pk=system_carrier.id, format="svg"),
+        )
+        response = self.client.get(url)
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(b"".join(response.streaming_content), EXPECTED_LABEL)
+
+    def test_label_preview_unknown_connection(self):
+        """An id matching no generic connection answers 404, for staff too."""
+        url = reverse(
+            "karrio.server.providers:carrier-label",
+            kwargs=dict(pk="unknown_connection_id", format="svg"),
+        )
+        response = self.client.get(url)
+
+        self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+
 
 LABEL_TEMPLATE = {
     "slug": "ucc_128",
@@ -177,3 +209,105 @@ LABEL_TEMPLATE = {
 EXPECTED_LABEL = (
     "<svg xmlns='http://www.w3.org/2000/svg' width='4in' height='6in'>CGI</svg>"
 ).encode("utf-8")
+
+
+class TestSystemConnectionLabelPreviewAccess(APITestCase):
+    """A generic SystemConnection's preview is served to staff only, directly or
+    through a token a staff member minted; to anyone else it answers like an
+    unknown id."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.staff = get_user_model().objects.create_user(
+            "staff@example.com", "test", is_staff=True
+        )
+        self.tenant = get_user_model().objects.create_user("tenant@example.com", "test")
+        self.system_connection = providers.SystemConnection.objects.create(
+            carrier_code="generic",
+            carrier_id="system-custom",
+            test_mode=True,
+            active=True,
+            credentials=dict(
+                custom_carrier_name="System Custom Carrier",
+                label_template=LABEL_TEMPLATE,
+            ),
+            capabilities=["rating", "shipping"],
+        )
+        self.own_connection = providers.CarrierConnection.objects.create(
+            carrier_code="generic",
+            carrier_id="tenant-custom",
+            test_mode=True,
+            active=True,
+            created_by=self.tenant,
+            credentials=dict(
+                custom_carrier_name="Tenant Carrier", label_template=LABEL_TEMPLATE
+            ),
+        )
+        self.client = APIClient()
+
+        access = mock.patch(
+            "karrio.server.core.models.base.get_access_filter", CreatorAccess()
+        )
+        access.start()
+        self.addCleanup(access.stop)
+
+    def _as(self, user) -> None:
+        token = Token.objects.create(user=user, test_mode=True)
+        self.client.credentials(HTTP_AUTHORIZATION=f"Token {token.key}")
+
+    def _mint(self, connection_id):
+        return self.client.post(
+            "/api/tokens",
+            {
+                "resource_type": "carrier",
+                "resource_ids": [connection_id],
+                "access": ["label_preview"],
+            },
+            format="json",
+        )
+
+    def _preview(self, connection_id):
+        return self.client.get(f"/v1/carriers/{connection_id}/label.svg")
+
+    def test_staff_mints_and_previews_a_system_connection(self):
+        self._as(self.staff)
+        direct = self._preview(self.system_connection.id)
+        minted = self._mint(self.system_connection.id)
+        url = minted.data["resource_urls"][self.system_connection.id]
+
+        self.client.credentials()
+        linked = self.client.get(url.replace("label.pdf", "label.svg"))
+
+        self.assertEqual(
+            (direct.status_code, minted.status_code, linked.status_code),
+            (status.HTTP_200_OK, status.HTTP_201_CREATED, status.HTTP_200_OK),
+        )
+        self.assertEqual(b"".join(linked.streaming_content), EXPECTED_LABEL)
+
+    def test_a_tenant_cannot_mint_for_or_preview_a_system_connection(self):
+        self._as(self.tenant)
+        minted = self._mint(self.system_connection.id)
+        unknown_mint = self._mint("car_unknown")
+        preview = self._preview(self.system_connection.id)
+        unknown = self._preview("car_unknown")
+
+        self.assertEqual(
+            (minted.status_code, minted.data), (unknown_mint.status_code, unknown_mint.data)
+        )
+        self.assertEqual(minted.status_code, status.HTTP_404_NOT_FOUND)
+        self.assertEqual(preview.status_code, status.HTTP_404_NOT_FOUND)
+        self.assertEqual(
+            preview.json()["error"].replace(self.system_connection.id, "<id>"),
+            unknown.json()["error"].replace("car_unknown", "<id>"),
+        )
+
+    def test_a_tenant_still_previews_and_mints_for_its_own_connection(self):
+        self._as(self.tenant)
+        direct = self._preview(self.own_connection.id)
+        minted = self._mint(self.own_connection.id)
+
+        self.assertEqual(
+            (direct.status_code, minted.status_code),
+            (status.HTTP_200_OK, status.HTTP_201_CREATED),
+        )
+        self.assertEqual(b"".join(direct.streaming_content), EXPECTED_LABEL)
