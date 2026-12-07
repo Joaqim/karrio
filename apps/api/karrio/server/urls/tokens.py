@@ -98,6 +98,10 @@ RESOURCE_ACCESS_MODELS: dict = {
     ("carrier", "label_preview"): "providers.CarrierConnection",
 }
 
+STAFF_RESOURCE_ACCESS_MODELS = {
+    ("carrier", "label_preview"): "providers.SystemConnection",
+}
+
 
 def authorize_resource_ids(request, resource_type: str, resource_ids: list, access: list) -> None:
     """Refuse a token unless the caller can see every requested resource; missing and foreign ids answer alike."""
@@ -112,6 +116,13 @@ def authorize_resource_ids(request, resource_type: str, resource_ids: list, acce
 
     wanted = set(resource_ids)
     found = set(model.access_by(request).filter(pk__in=wanted).values_list("pk", flat=True))
+
+    staff_label = STAFF_RESOURCE_ACCESS_MODELS.get((resource_type, (access or [None])[0]))
+    if staff_label and found != wanted and request.user.is_staff:
+        found |= set(
+            apps.get_model(staff_label).objects.filter(pk__in=wanted - found).values_list("pk", flat=True)
+        )
+
     if found != wanted:
         raise exceptions.NotFound(_("One or more resources were not found."))
 
