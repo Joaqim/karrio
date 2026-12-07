@@ -130,11 +130,16 @@ The preview endpoint resolves the template from connection credentials and retur
    Pinned by `TestAdminSystemConnectionLabelTemplate` in `modules/admin/karrio/server/admin/tests/test_connections.py`, which also asserts the other credential keys survive the partial update.
    No full-dict hydration is required.
 
-2. The preview endpoint resolves `CarrierConnection` first, then `SystemConnection`, and keeps its 409 error response when neither matches.
-   This serves the admin editor's preview button for system carriers while leaving tenant-owned behavior unchanged.
-   Brokered connections remain unserved: no UI path previews them (the tenant modal opens only on owned connections), matching the "restrict" side of the question and the endpoint's existing authenticated, not-org-scoped posture.
+2. The preview endpoint serves a generic `SystemConnection` to staff only (`request.user.is_staff`), and answers 404 for any id the caller may not preview, staff included.
+   A signed-in caller resolves its own `CarrierConnection` through `access_by` first; only a staff caller then falls back to `SystemConnection`.
+   A `?token=` link resolves either kind, because `/api/tokens` mints a `carrier` / `label_preview` token for a `SystemConnection` only to staff (`STAFF_RESOURCE_ACCESS_MODELS` in `apps/api/karrio/server/urls/tokens.py`), and every other caller keeps the `CarrierConnection`-only check.
+   A tenant asking for a system connection gets the same 404 as for an unknown id, at minting and at the preview, so the response does not reveal that the connection exists.
+   This replaces the first draft of this resolution, which relied on the endpoint being authenticated but not org-scoped.
+   Upstream's preview access hardening (`fix(providers): require access to the carrier label template preview`) scoped the endpoint to the caller and to tokens minted through `/api/tokens`, and its 404 replaced the 409 for an unknown connection; the shared label template modal now mints that token before opening the preview, so the admin editor needs minting as well as the view to accept system connections.
+   Upstream karrio is archived, so the fork owns this security posture; staff-only follows the admin GraphQL schema, which gates the system-connection mutations on `is_staff`.
+   Brokered connections remain unserved: no UI path previews them (the tenant modal opens only on owned connections).
    Template reads go through `get_credentials()` so encrypted-credential editions resolve identically.
-   Pinned by `test_label_preview_for_system_connection` and `test_label_preview_unknown_connection` in `modules/core/karrio/server/providers/tests/test_label_preview.py`.
+   Pinned by `test_label_preview_for_system_connection`, `test_label_preview_unknown_connection`, and `TestSystemConnectionLabelPreviewAccess` in `modules/core/karrio/server/providers/tests/test_label_preview.py`.
 
 Verification: `karrio.server.admin.tests` (96 tests), `karrio.server.providers.tests` (26), and `karrio.server.graph.tests` (108) pass via the worktree overlay runner; `tsc --noEmit` on `packages/admin` is clean; the `@karrio/dashboard` production build (which compiles the admin carriers page) succeeds.
 The manual dev-deployment check from the testing strategy remains open.
