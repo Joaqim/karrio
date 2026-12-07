@@ -32,6 +32,7 @@ worktree=
 force=0
 
 BRANCHES=(
+  fix-sdk-urlopen-span-resend
   fix-core-small
   fix-core-pickup-shipment-ids
   fix-pickup-cancel-capability-gate
